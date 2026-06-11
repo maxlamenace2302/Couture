@@ -1,0 +1,613 @@
+# Conception complète — Assistant de planification pour atelier de couture de luxe
+
+**Version 1.0 — Juin 2026**
+**Approche retenue : C (hybride progressif) — heuristique explicable en MVP, solveur d'optimisation en version avancée, apprentissage des temps en version IA.**
+
+**Décisions de cadrage validées :**
+
+| Sujet | Décision |
+|---|---|
+| Mode de production | Mixte : pièce entière par une salariée OU découpage en opérations, selon le vêtement/la commande |
+| Temps de référence | Gammes et fiches techniques existantes → valeurs initiales du système |
+| Ressources | Salariées + machines partagées + postes spécifiques (problème de type *job-shop*) |
+| Replanification | Le système propose, le dirigeant valide avant application |
+| Pointage salariées | 1–2 terminaux partagés en atelier (mode borne/kiosque) |
+| Nature du livrable | Spécification de conception complète |
+
+---
+
+## 1. Définition précise du problème métier
+
+### 1.1 Formulation
+
+L'atelier doit résoudre en continu un **problème d'ordonnancement de production à ressources multiples et hétérogènes** :
+
+> Étant donné un carnet de commandes (client, type de vêtement, quantité, date de livraison), affecter chaque opération de fabrication à une salariée, une machine et un poste, sur un créneau horaire, de façon à **livrer toutes les commandes à temps**, en **équilibrant la charge**, en **maîtrisant le coût de production**, tout en respectant les horaires contractuels, les compétences et les contraintes physiques de l'atelier.
+
+En recherche opérationnelle, c'est un *Flexible Job-Shop Scheduling Problem* (FJSP) : chaque pièce suit une gamme d'opérations ordonnées, chaque opération peut être réalisée par plusieurs ressources alternatives à des vitesses différentes. Ce problème est NP-difficile — c'est précisément pourquoi le planning manuel est si chronophage, et pourquoi une approche progressive (heuristique → solveur) est justifiée.
+
+### 1.2 Dysfonctionnements actuels
+
+1. **Temps dirigeant consommé** : la planification manuelle mobilise plusieurs heures par semaine d'un temps à forte valeur (relation clients, développement commercial).
+2. **Connaissance tacite et non capitalisée** : "qui est bonne sur quoi" et "combien de temps ça prend vraiment" n'existent que dans la tête du dirigeant. Risque majeur en cas d'absence ou de croissance.
+3. **Absence de mesure des temps réels** : les écarts entre gamme théorique et réalité ne sont jamais objectivés → devis imprécis, marges mal connues.
+4. **Détection tardive des retards** : sans projection de charge, un dépassement se découvre quand il est trop tard pour réagir (heures supplémentaires en urgence, négociation de délai dégradée).
+5. **Coût de production estimé a posteriori** : impossible de savoir en cours de fabrication si une commande est rentable.
+
+### 1.3 Spécificités du secteur luxe (contraintes métier non négociables)
+
+- **La qualité prime sur la vitesse** : l'algorithme ne doit jamais affecter une opération critique (ex. finitions main sur une veste Vuitton) à une salariée sous-qualifiée pour gagner du temps. La compétence est une **contrainte dure**, la vitesse un critère d'optimisation.
+- **Fiabilité des délais** : un retard envers une maison de luxe a un coût relationnel disproportionné (perte de référencement). Le taux de service est le KPI n°1.
+- **Traçabilité** : les maisons exigent de plus en plus de savoir qui a fait quoi, quand (lien futur avec les exigences RSE/traçabilité du luxe).
+- **Confidentialité inter-clients** : les informations d'une maison ne doivent pas fuiter vers une autre (prototypes, volumes).
+
+### 1.4 Critères de succès du projet
+
+| Critère | Cible indicative |
+|---|---|
+| Temps de planification hebdomadaire du dirigeant | −80 % (de plusieurs heures à < 30 min de validation) |
+| Taux de service (livraisons à l'heure) | ≥ 98 % |
+| Fiabilité des estimations de temps | Écart moyen < 10 % après 3 mois de données |
+| Adoption par les salariées | ≥ 95 % des tâches pointées sans rappel |
+| Connaissance des coûts | Coût réel disponible par commande sous 24 h après livraison |
+
+**Données nécessaires à ce stade** : carnet de commandes historique (6–12 mois si disponible), gammes/fiches techniques existantes, liste des machines et postes, profils des 10 salariées.
+
+**Améliorations futures** : intégrer les approvisionnements matière (un planning n'est exécutable que si le tissu est arrivé) — volontairement hors périmètre V1 (YAGNI), mais le modèle de données le prévoit (champ `material_ready_date` sur les commandes).
+
+---
+
+## 2. Fonctionnalités nécessaires
+
+**Logique métier** : les fonctionnalités sont organisées en 9 modules correspondant aux flux réels de l'atelier — une commande entre, elle est transformée en tâches, les tâches sont planifiées, exécutées, mesurées, valorisées. La priorisation MoSCoW garantit un MVP resserré.
+
+### Module A — Référentiel atelier (Must have)
+- Gestion des clients (maisons), avec conditions spécifiques (exigences, contacts).
+- Catalogue des types de vêtements.
+- **Gammes opératoires flexibles** : pour chaque type de vêtement, une liste ordonnée de 1 à N opérations. Le mode "pièce entière par une salariée" est simplement une gamme à une seule opération — un seul modèle de données couvre les deux modes de production (décision de cadrage n°1).
+- Chaque opération de gamme précise : temps standard (issu des fiches techniques), niveau de compétence requis, type de machine et/ou poste requis.
+- Gestion des machines (quantité disponible par type) et des postes spécifiques.
+
+### Module B — Profils salariées (Must have)
+- Coût horaire chargé, horaires contractuels (35 h, répartition hebdomadaire), absences/congés.
+- Niveau technique global + **matrice de compétences** par opération (échelle 0–3 : non formée / en formation / autonome / experte).
+- Points forts / points faibles (champ qualitatif structuré : opérations de prédilection, opérations à éviter).
+- Temps moyen de fabrication par type de vêtement et par opération : **initialisé depuis les gammes, recalculé automatiquement** depuis les pointages réels (module G).
+- Historique de production consultable.
+
+### Module C — Commandes (Must have)
+- Saisie : client, type(s) de vêtement, quantité, date de livraison, prix de vente (pour la marge).
+- Statuts : brouillon → confirmée → planifiée → en production → terminée → livrée.
+- Explosion automatique en tâches via les gammes (1 pièce × 1 opération = 1 tâche).
+
+### Module D — Moteur de planification (Must have)
+- Génération automatique d'un planning proposé (algorithme §7).
+- **Workflow propose/valide** (décision de cadrage n°4) : aucune proposition n'est appliquée sans validation du dirigeant ; possibilité d'ajustement manuel (glisser-déposer) avant validation.
+- Replanification déclenchée par événement (nouvelle commande, retard détecté, absence) → nouvelle proposition.
+- Verrouillage des tâches en cours (jamais réaffectées par une replanification).
+
+### Module E — Exécution atelier / borne (Must have)
+- Identification rapide sur terminal partagé (code PIN 4 chiffres ou badge).
+- Vue "mes tâches du jour" ; boutons Démarrer / Pause / Terminer.
+- Enregistrement automatique des temps (horodatage serveur).
+- Déclaration d'aléa (problème matière, machine en panne, pièce non conforme) avec motif.
+
+### Module F — Coûts (Must have, version simple en MVP)
+- Coût main-d'œuvre réel = Σ (temps pointé × coût horaire de la salariée).
+- Coût prévisionnel au devis = Σ (temps standard × coût horaire moyen pondéré).
+- Marge par commande = prix de vente − coût MO réel − coûts directs saisis (matière si fournie par l'atelier).
+
+### Module G — Apprentissage des temps (Should have, automatisé en V3)
+- Recalcul du coefficient de performance par salariée × opération (détail §7.3).
+- Détection des dérives (une salariée qui ralentit anormalement = signal de fatigue, de problème matière ou de formation).
+
+### Module H — Alertes et risques (Should have)
+- Commande à risque de retard (marge de sécurité < seuil).
+- Surcharge atelier (charge > capacité sur l'horizon).
+- Pointage anormal (tâche démarrée depuis > 2× le temps estimé, oubli de clôture en fin de journée).
+
+### Module I — Tableaux de bord et KPI (Must have version simple, Should have version complète)
+- Détail aux §9 et §10.
+
+**Won't have (V1, explicitement exclus)** : gestion des approvisionnements matière, facturation, paie, qualité documentée (fiches de contrôle), multi-ateliers, application mobile native.
+
+**Justification du découpage** : chaque module a une responsabilité unique et une interface claire avec les autres (le moteur D ne connaît que les tâches, les ressources et les contraintes ; la borne E ne connaît que les tâches affectées). On peut développer, tester et faire évoluer chaque module indépendamment.
+
+**Améliorations futures** : module approvisionnements, portail client (les maisons suivent l'avancement de leurs commandes), module qualité.
+
+---
+
+## 3. Structure complète de l'application
+
+**Logique métier** : deux populations d'utilisateurs aux besoins opposés — le dirigeant (richesse fonctionnelle, écran large, bureau) et les salariées (rapidité extrême, debout en atelier, terminal partagé). D'où **une seule application web, deux interfaces distinctes**.
+
+### 3.1 Architecture en couches
+
+```
+┌─────────────────────────────────────────────────────┐
+│  PRÉSENTATION (web responsive)                      │
+│  ├── Interface Gestion (dirigeant) — desktop        │
+│  └── Interface Borne (salariées) — mode kiosque     │
+├─────────────────────────────────────────────────────┤
+│  API BACKEND (REST)                                 │
+│  ├── Services métier : commandes, profils, coûts,   │
+│  │   pointage, alertes                              │
+│  └── MOTEUR DE PLANIFICATION (service isolé)        │
+│      ├── V1 : heuristique à règles de priorité      │
+│      ├── V2 : solveur de contraintes (scénarios)    │
+│      └── V3 : modèle d'apprentissage des temps      │
+├─────────────────────────────────────────────────────┤
+│  BASE DE DONNÉES relationnelle (PostgreSQL)         │
+│  + journal d'événements (pointages bruts, immuable) │
+└─────────────────────────────────────────────────────┘
+```
+
+### 3.2 Justification des choix
+
+- **Application web (pas d'app native)** : un seul code, fonctionne sur le PC du bureau et sur les tablettes/terminaux de l'atelier via navigateur en mode plein écran. Coût et maintenance minimaux pour une structure de 10 personnes.
+- **Moteur de planification isolé derrière une interface claire** (`proposer_planning(commandes, ressources, contraintes, paramètres) → scénario`) : c'est la pièce qui évoluera le plus (heuristique → solveur → IA). L'isolation permet de remplacer le moteur sans toucher au reste — condition de la roadmap en 3 versions.
+- **Base relationnelle** : les données sont fortement structurées et relationnelles (commandes ↔ tâches ↔ salariées ↔ pointages) ; l'intégrité référentielle est critique pour les calculs de coûts.
+- **Journal de pointages immuable** (append-only) : on ne modifie jamais un pointage brut, on ajoute des corrections. Indispensable pour la confiance (les salariées savent que leurs temps ne sont pas "retouchés" silencieusement) et pour la fiabilité de l'apprentissage.
+- **Hébergement cloud français/européen** (ex. Scaleway, OVH) : données personnelles de salariées + données confidentielles de maisons de luxe → souveraineté et RGPD facilités.
+
+### 3.3 Flux de données principal
+
+1. Commande saisie → explosion en tâches via les gammes.
+2. Moteur → proposition de planning (scénario) → validation dirigeant → planning actif.
+3. Borne → pointages → journal immuable → mise à jour de l'avancement réel.
+4. Écart réel/prévu détecté → alerte → le moteur propose une replanification → validation.
+5. Tâche terminée → temps réel consolidé → recalcul des coûts → (V3) recalcul des coefficients de performance.
+
+**Données nécessaires** : aucune donnée nouvelle, cette section organise les flux des modules du §2.
+
+**Améliorations futures** : API publique pour intégrations (comptabilité, portail client), notifications push, mode hors-ligne de la borne (file d'attente locale des pointages en cas de coupure réseau).
+
+---
+
+## 4. Rôles utilisateurs
+
+**Logique métier** : structure de 10 salariées → modèle de rôles volontairement simple, mais conçu pour s'étendre (cheffe d'atelier, comptable) sans refonte. Les données de performance individuelles sont des **données personnelles sensibles socialement** : le cloisonnement des accès est autant une exigence RGPD qu'une condition de paix sociale.
+
+| Permission | Dirigeant (admin) | Salariée | Cheffe d'atelier *(futur)* | Lecture seule *(futur, ex. comptable)* |
+|---|---|---|---|---|
+| Référentiel (gammes, machines, clients) | CRUD | — | Lecture | Lecture |
+| Commandes | CRUD | — | Lecture + avancement | Lecture |
+| Profils salariées (coût horaire, perf.) | CRUD | **Son profil uniquement** (sans coût horaire des autres) | Compétences seulement, pas les coûts | Coûts agrégés seulement |
+| Génération / validation planning | Oui | — | Proposer (validation dirigeant) | — |
+| Planning consultable | Complet | **Ses tâches uniquement** | Complet | — |
+| Pointage | Correction (tracée) | Ses pointages | Correction (tracée) | — |
+| Dashboards | Complet | Personnel uniquement | Atelier sans coûts | Financier |
+
+**Règles structurantes :**
+
+1. **Une salariée ne voit jamais les temps, performances ou coûts des autres.** Aucun classement public. C'est un choix éthique et stratégique : un système perçu comme un outil de surveillance comparative sera saboté (pointages bâclés) et détruira la donnée même dont dépend tout le projet.
+2. **Toute correction de pointage est tracée** (qui, quand, ancienne/nouvelle valeur, motif).
+3. L'identification borne (PIN 4 chiffres) est distincte du compte web personnel (email + mot de passe) : la borne privilégie la vitesse, le compte web la sécurité.
+
+**Données nécessaires** : matrice de permissions ci-dessus, déclinée en politique d'accès au niveau de l'API (jamais seulement dans l'interface).
+
+**Améliorations futures** : rôle "client" pour un portail maisons (suivi d'avancement sans aucune donnée interne), authentification badge NFC sur la borne.
+
+---
+
+## 5. Conception de la base de données
+
+**Logique métier** : le schéma traduit trois principes — (1) une gamme flexible de 1 à N opérations unifie les deux modes de production ; (2) la séparation stricte entre le **planifié** (tâches, affectations) et le **réel** (pointages immuables) ; (3) les temps appris sont stockés à part des temps standards, jamais écrasés l'un par l'autre.
+
+### 5.1 Schéma relationnel (tables principales)
+
+**Référentiel**
+
+```
+clients
+  id, nom, contact, exigences_specifiques, actif
+
+garment_types (types de vêtement)
+  id, client_id (nullable : un modèle peut être propre à une maison),
+  nom, reference, description, prix_vente_unitaire_defaut
+
+operations (catalogue d'opérations standard)
+  id, nom (ex. coupe, assemblage, pose doublure, finitions main,
+  repassage, contrôle), description
+
+routings (gammes : 1 ligne = 1 opération d'un type de vêtement)
+  id, garment_type_id, operation_id, ordre (séquence),
+  temps_standard_min (issu des fiches techniques),
+  niveau_competence_requis (0-3),
+  machine_type_id (nullable), workstation_id (nullable),
+  parallele_possible (bool : opérations sur pièces différentes
+  d'une même commande exécutables en parallèle)
+  → une gamme à 1 ligne = mode "pièce entière par une salariée"
+
+machine_types
+  id, nom (ex. piqueuse plate, surjeteuse, presse), quantite_disponible
+
+workstations (postes spécifiques)
+  id, nom (ex. table de coupe, poste repassage), machine_type_id (nullable)
+```
+
+**Ressources humaines**
+
+```
+employees
+  id, nom, prenom, pin_borne (haché), email, cout_horaire_charge,
+  niveau_global (0-3), points_forts (texte structuré),
+  points_faibles (texte structuré), date_entree, actif
+
+employee_schedules (horaires contractuels)
+  id, employee_id, jour_semaine, heure_debut, heure_fin
+  (35 h réparties ; permet des plannings individualisés)
+
+employee_absences
+  id, employee_id, date_debut, date_fin, type (congé, maladie, formation)
+
+employee_skills (matrice de compétences)
+  id, employee_id, operation_id, niveau (0-3), commentaire
+
+employee_performance (coefficients appris — cœur du système apprenant)
+  id, employee_id, garment_type_id, operation_id,
+  coefficient (1.0 = conforme à la gamme ; 0.85 = 15 % plus rapide),
+  nb_observations, ecart_type, date_recalcul
+  → temps estimé personnalisé = temps_standard × coefficient
+```
+
+**Commandes et production**
+
+```
+orders
+  id, client_id, reference, date_commande, date_livraison,
+  prix_vente_total, material_ready_date (nullable),
+  statut (brouillon|confirmee|planifiee|en_production|terminee|livree),
+  notes
+
+order_lines
+  id, order_id, garment_type_id, quantite, prix_vente_unitaire
+
+production_units (pièces physiques individuelles)
+  id, order_line_id, numero_piece, statut
+  → granularité nécessaire : la pièce n°3 peut être au montage
+    pendant que la n°4 est encore à la coupe
+
+tasks (1 tâche = 1 opération × 1 pièce, instanciée depuis la gamme)
+  id, production_unit_id, routing_id, statut
+  (a_planifier|planifiee|en_cours|en_pause|terminee|bloquee),
+  temps_estime_min (standard × coefficient de la salariée affectée)
+```
+
+**Planification et scénarios**
+
+```
+schedule_versions (scénarios de planning)
+  id, nom, date_generation, parametres_json (pondérations, options),
+  statut (proposition|active|archivee|simulation),
+  score_retards, score_cout, score_equilibrage
+  → support direct de la simulation multi-scénarios (§8) et du
+    workflow propose/valide : un seul scénario "actif" à la fois
+
+assignments (affectations au sein d'un scénario)
+  id, schedule_version_id, task_id, employee_id,
+  workstation_id (nullable), machine_type_id (nullable),
+  debut_planifie, fin_planifiee, verrouille (bool : tâche en cours,
+  jamais réaffectée)
+```
+
+**Exécution réelle (journal immuable)**
+
+```
+time_entries (pointages bruts — append-only, jamais modifiés)
+  id, task_id, employee_id, type (start|pause|resume|stop|finish),
+  horodatage (serveur), source (borne_id)
+
+time_corrections (corrections tracées)
+  id, time_entry_id, corrige_par (user_id), ancienne_valeur,
+  nouvelle_valeur, motif, horodatage
+
+incidents (aléas déclarés)
+  id, task_id, employee_id, type (matiere|machine|qualite|autre),
+  commentaire, horodatage, resolu
+
+alerts
+  id, type (retard_risque|surcharge|pointage_anormal|derive_perf),
+  entite_concernee, severite, message, date, traitee
+```
+
+### 5.2 Justification des choix de modélisation
+
+- **`production_units` (pièce individuelle)** : sans cette table, impossible de suivre une commande de 50 vestes dont les pièces avancent en décalé, ni de paralléliser les opérations entre salariées. C'est le pivot du mode "opérations réparties".
+- **`employee_performance` séparée de `routings`** : le temps standard (référence contractuelle issue des fiches techniques, utile pour les devis) ne doit jamais être écrasé par l'apprentissage. Le coefficient appris s'applique *par-dessus*. On garde `nb_observations` et `ecart_type` pour ne faire confiance au coefficient qu'à partir d'un volume suffisant (§7.3).
+- **`schedule_versions` + `assignments`** : la version de planning comme objet de première classe rend la simulation de scénarios (§8) et le workflow propose/valide **natifs dans le modèle**, pas bricolés ensuite.
+- **`time_entries` en événements bruts** (start/pause/stop) plutôt qu'en durées : la durée se calcule, l'événement se constate. On peut toujours recalculer, corriger des oublis, détecter des anomalies — l'inverse est impossible.
+
+**Données nécessaires au remplissage initial** : fiches techniques → `routings` ; liste machines/postes ; profils des 10 salariées + matrice de compétences (atelier d'1/2 journée avec le dirigeant pour la remplir) ; carnet de commandes en cours.
+
+**Améliorations futures** : tables `materials` et `material_receipts` (approvisionnements), `quality_checks` (contrôles), partitionnement de `time_entries` par année quand le volume grossit.
+
+---
+
+## 6. Écrans de l'application
+
+**Logique métier** : deux interfaces aux philosophies opposées. Côté gestion : densité d'information, vision globale, contrôle. Côté borne : zéro friction, gros boutons, parcours en 3 tapes maximum — une salariée debout, les mains occupées, ne doit jamais passer plus de 10 secondes au terminal.
+
+### 6.1 Interface Gestion (dirigeant)
+
+**É1 — Tableau de bord** (écran d'accueil) : détaillé au §10.1.
+
+**É2 — Commandes**
+Liste filtrable (client, statut, échéance) avec code couleur de risque (vert/orange/rouge selon la marge de sécurité). Fiche commande : lignes, avancement par pièce (n° 1 à N avec statut), temps consommé vs estimé, coût réel cumulé vs devis. Bouton « Planifier » → déclenche le moteur.
+
+**É3 — Planning (vue centrale de l'application)**
+Gantt interactif avec deux axes commutables :
+- *Par salariée* (lignes = 10 salariées, blocs = tâches) → vision charge et équilibrage ;
+- *Par commande* (lignes = commandes, blocs = opérations) → vision délais et chemin critique.
+Surcouche machines : les créneaux d'occupation des machines partagées apparaissent en filigrane pour comprendre les goulots. Glisser-déposer pour ajustement manuel ; les conflits créés (compétence insuffisante, machine déjà prise, dépassement d'horaire) s'affichent en rouge immédiatement, mais le dirigeant garde le dernier mot (le système informe, n'interdit pas).
+
+**É4 — Validation de proposition**
+Écran de comparaison « planning actif vs proposition » : différences surlignées (tâches déplacées, réaffectées), impacts chiffrés (dates de fin par commande, taux d'occupation, coût MO, nombre de retards évités/créés). Boutons : Valider / Ajuster (→ É3 en mode édition) / Rejeter. C'est l'incarnation du workflow propose/valide.
+
+**É5 — Simulation de scénarios** : détaillé au §8.
+
+**É6 — Profils salariées**
+Fiche par salariée : informations contractuelles, matrice de compétences (grille opérations × niveau, éditable), points forts/faibles, coefficients de performance par type de vêtement avec indice de confiance (nb d'observations), historique de production, courbe d'évolution. Accès restreint au dirigeant.
+
+**É7 — Référentiel**
+Gestion des types de vêtements et de leurs gammes (éditeur de séquence d'opérations avec temps standard, compétence et machine requises), machines, postes, clients.
+
+**É8 — Coûts et marges**
+Par commande : décomposition prix de vente / coût MO réel / coûts directs / marge. Vue agrégée par client et par type de vêtement (quels produits sont rentables ?).
+
+### 6.2 Interface Borne (salariées, mode kiosque)
+
+**B1 — Identification** : grille des 10 avatars/prénoms + saisie PIN 4 chiffres. Déconnexion automatique après 30 secondes d'inactivité (terminal partagé).
+
+**B2 — Mes tâches du jour** : liste ordonnée des tâches affectées (photo/croquis du modèle, client, opération, temps estimé — jamais présenté comme un chronomètre à battre mais comme un repère). La tâche en cours s'affiche en grand avec le temps écoulé.
+
+**B3 — Actions** : trois boutons pleine largeur — **Démarrer** / **Pause** / **Terminer** — plus un bouton « Signaler un problème » (4 motifs tapables : matière, machine, qualité, autre + commentaire optionnel). Terminer demande une confirmation simple. Une seule tâche en cours par salariée (démarrer une tâche met l'autre en pause automatiquement, avec confirmation).
+
+**B4 — Mon récapitulatif** (optionnel, consultation) : mes tâches terminées cette semaine, mon planning des prochains jours. Aucune donnée comparative.
+
+**Justification** : le pointage est le carburant de tout le système (temps réels → coûts, apprentissage, alertes). Si la borne demande plus de 3 tapes ou 10 secondes, les pointages seront faux ou oubliés et tout l'édifice s'effondre. L'UX de la borne est donc une décision *stratégique*, pas cosmétique.
+
+**Données nécessaires** : photos/croquis des modèles (améliore fortement l'utilisabilité de B2), avatars des salariées.
+
+**Améliorations futures** : badge NFC (identification en 1 geste), affichage atelier sur grand écran (planning du jour anonymisé), application mobile de consultation pour les salariées volontaires.
+
+---
+
+## 7. Algorithme d'affectation automatique
+
+**Logique métier** : reproduire — en mieux instrumenté — le raisonnement actuel du dirigeant : « quelle est la commande la plus urgente ? qui est capable de faire cette opération ? parmi elles, qui est le meilleur choix compte tenu de sa vitesse, de son coût, de sa charge ? la machine est-elle libre ? ». Cette transparence est la condition de la confiance, donc de l'adoption (approche C validée).
+
+### 7.1 Préparation : explosion et estimation
+
+1. Chaque commande confirmée est explosée : pour chaque pièce (`production_unit`), une tâche par opération de gamme, avec contrainte de précédence (l'opération k de la pièce p ne peut commencer qu'après la fin de l'opération k−1 de la même pièce).
+2. Le temps estimé d'une tâche pour une salariée e :
+   `temps_estime(t, e) = temps_standard(t) × coefficient(e, vetement, operation)`
+   Si `nb_observations < 5`, le coefficient appris est ignoré au profit d'un coefficient lissé vers 1.0 (détail §7.3) — on ne fait pas confiance à 2 mesures.
+
+### 7.2 Boucle d'affectation (heuristique à règles de priorité)
+
+```
+ENTRÉES : tâches à planifier, salariées (horaires, absences, compétences,
+          coefficients), machines (capacités), postes, planning verrouillé
+          (tâches en cours), paramètres (pondérations w1..w4, marge de
+          sécurité cible)
+
+1. CALCUL D'URGENCE de chaque commande :
+   slack = date_livraison − date_du_jour − durée_restante_estimée
+   (durée restante = somme des temps estimés des tâches non terminées,
+   projetée sur la capacité disponible)
+   Trier les commandes par slack croissant (la plus contrainte d'abord).
+
+2. POUR chaque commande (ordre d'urgence),
+   POUR chaque tâche libérée (précédences satisfaites) :
+
+   a. CANDIDATES = salariées telles que :
+      - niveau(e, operation) ≥ niveau_requis      [contrainte DURE]
+      - créneau disponible dans horaires − absences − déjà affecté
+      - machine/poste requis disponible sur le créneau
+
+   b. SCORE de chaque candidate (à minimiser) :
+      score(e) = w1 × temps_estime(t, e) normalisé      [vitesse]
+               + w2 × cout_horaire(e) normalisé          [coût]
+               + w3 × charge_actuelle(e) normalisée      [équilibrage]
+               − w4 × bonus_specialite(e, operation)     [points forts]
+      Pondérations par défaut : w1=0.4, w2=0.2, w3=0.3, w4=0.1
+      → ajustables par le dirigeant, et base des scénarios du §8.
+
+   c. AFFECTER au meilleur score, au plus tôt ; réserver salariée +
+      machine + poste sur le créneau ; propager aux tâches suivantes.
+
+3. SI une commande termine après sa date de livraison :
+   - tenter les leviers dans l'ordre : réaffectation des tâches des
+     commandes à slack confortable → proposition d'heures
+     supplémentaires (chiffrées) → signalement « retard inévitable »
+     avec les 3 commandes en conflit de ressources.
+   - ne JAMAIS résoudre en violant une contrainte de compétence.
+
+SORTIE : schedule_version (statut = proposition) + indicateurs
+         (retards, occupation, coût) → écran de validation É4.
+```
+
+**Règles de stabilité** (essentielles à l'acceptabilité humaine) :
+- Les tâches `verrouille = vrai` (en cours) ne bougent jamais.
+- À score proche (< 5 % d'écart), conserver l'affectation du planning précédent : un planning qui change sans cesse épuise l'atelier.
+- Limiter les changements de pièce en cours de gamme : si Marie a fait le montage de la pièce 7, lui laisser les finitions de la pièce 7 si possible (continuité = qualité, particulièrement en confection luxe).
+
+### 7.3 Apprentissage des coefficients (le « système qui apprend »)
+
+À chaque tâche terminée, le temps réel (calculé depuis les `time_entries`, pauses déduites, incidents exclus ou marqués) met à jour le coefficient :
+
+```
+ratio_observe = temps_reel / temps_standard
+coefficient ← α × ratio_observe + (1 − α) × coefficient    (α ≈ 0.2)
+```
+
+- **Lissage exponentiel** (α = 0.2) : une mesure isolée ne bouleverse pas l'estimation, mais une évolution réelle (montée en compétence) est intégrée en quelques semaines.
+- **Garde-fous** : ratios aberrants (< 0.3 ou > 3.0) écartés et signalés comme anomalie de pointage plutôt qu'intégrés ; coefficient utilisé par le moteur seulement si `nb_observations ≥ 5`, sinon coefficient tiré vers 1.0 proportionnellement à la confiance ; les tâches avec incident déclaré sont exclues du calcul (une panne machine ne rend pas la salariée « lente »).
+- **Double usage vertueux** : le coefficient sert à mieux planifier ET à objectiver les besoins de formation (un coefficient durablement > 1.3 sur une opération = signal de formation, pas de sanction — voir risques §11).
+
+**Justification de l'heuristique vs solveur en V1** : l'heuristique produit une proposition en moins d'une seconde, chaque affectation est explicable en une phrase (« Sophie : seule experte finitions disponible avant jeudi »), et le code reste maintenable. Le solveur (V2) apportera l'optimisation globale là où l'heuristique plafonne — typiquement les semaines de forte charge où l'ordre d'affectation gourmand laisse des trous.
+
+**Données nécessaires** : tout le référentiel du §5, matrice de compétences remplie, pondérations initiales.
+
+**Améliorations futures (V2/V3)** : solveur CP-SAT (OR-Tools) sur le même modèle de données ; prise en compte de la courbe de fatigue (éviter 5 h de finitions main d'affilée) ; coefficient contextuel (Marie est plus rapide le matin).
+
+---
+
+## 8. Simulation de scénarios
+
+**Logique métier** : le planning n'est pas une vérité unique mais un arbitrage entre délais, coûts et charge. La simulation transforme les questions que le dirigeant se pose déjà (« et si j'accepte cette commande Chloé ? », « et si Marie est absente la semaine 24 ? ») en réponses chiffrées en quelques secondes.
+
+### Mécanisme
+
+La table `schedule_versions` rend la simulation native : un scénario = une exécution du moteur avec des **hypothèses modifiées**, stockée avec `statut = simulation`, sans aucun effet sur le planning actif.
+
+**Hypothèses simulables :**
+1. **Commande hypothétique** : « si j'accepte +30 blouses Vuitton pour le 15/07 » → le moteur planifie avec, et montre l'impact sur toutes les commandes existantes. Aide directe à la décision commerciale (accepter ? négocier le délai ? à quel prix ?).
+2. **Absence** : retirer une salariée sur une période → tester la robustesse, anticiper les congés d'été.
+3. **Heures supplémentaires** : autoriser +N h/semaine (avec surcoût horaire) → le moteur chiffre le coût exact pour tenir un délai.
+4. **Pondérations** : scénario « priorité délais » (w1↑) vs « priorité coûts » (w2↑) vs « priorité équilibrage » (w3↑).
+5. **Recrutement virtuel** (V2) : ajouter une salariée fictive de profil donné → objectiver une décision d'embauche.
+
+### Écran É5 — Comparateur
+
+Tableau côte à côte (2 à 4 scénarios) : date de fin par commande avec retard éventuel en rouge, taux d'occupation par salariée (mini-jauges), coût MO total, nombre d'heures supplémentaires, écart vs planning actif. En dessous, les Gantt miniatures alignés. Boutons : « Adopter ce scénario » (→ devient proposition à valider, workflow É4) / « Supprimer ».
+
+**Justification** : la simulation réutilise intégralement le moteur du §7 (zéro algorithme nouveau) — seules les entrées changent. C'est le rapport fonctionnalité/coût de développement le plus élevé de toute l'application, d'où sa place en début de V2.
+
+**Données nécessaires** : aucune nouvelle ; paramètres d'hypothèses saisis à la volée.
+
+**Améliorations futures** : simulation Monte-Carlo (tirer les temps dans leur distribution réelle, `ecart_type` de `employee_performance`, pour produire « 87 % de chances de livrer à temps » au lieu d'une date sèche) ; suggestion automatique du meilleur scénario.
+
+---
+
+## 9. Indicateurs clés de performance (KPI)
+
+**Logique métier** : chaque KPI répond à une décision concrète du dirigeant. Un indicateur qui ne déclenche aucune décision est du bruit — la liste est donc volontairement courte, hiérarchisée en trois familles.
+
+### Famille 1 — Tenir les délais (le contrat avec les maisons)
+
+| KPI | Définition | Décision associée | Cible |
+|---|---|---|---|
+| **Taux de service** | % commandes livrées ≤ date promise | Crédibilité commerciale ; KPI n°1 | ≥ 98 % |
+| **Commandes à risque** | Nb de commandes avec slack < marge de sécurité (ex. 2 jours) | Replanifier, négocier, renforcer | 0 |
+| **Retard moyen** | Jours de retard moyens sur commandes en retard | Gravité des dérapages | < 1 j |
+
+### Famille 2 — Maîtriser la production
+
+| KPI | Définition | Décision associée | Cible |
+|---|---|---|---|
+| **Taux d'occupation** | Heures planifiées / heures contractuelles, par salariée et global | Détecter sous-charge (chercher des commandes) ou surcharge (refuser, recruter) | 75–90 % |
+| **Écart temps réel / standard** | (temps réel − standard) / standard, par type de vêtement | Mettre à jour les gammes, recaler les devis | < ±10 % |
+| **Fiabilité des estimations** | Erreur absolue moyenne des temps estimés vs réels (MAPE) | Mesure que le système apprend vraiment | décroissant, < 10 % à M+3 |
+| **Taux de pointage propre** | % tâches sans correction ni anomalie | Santé de la donnée source | ≥ 95 % |
+
+### Famille 3 — Gagner de l'argent
+
+| KPI | Définition | Décision associée | Cible |
+|---|---|---|---|
+| **Marge par commande** | Prix de vente − coût MO réel − coûts directs | Renégocier les prix, identifier les commandes à perte | selon politique |
+| **Marge par client / par type de vêtement** | Agrégation de la précédente | Orienter le mix commercial (quels produits, quelles maisons) | — |
+| **Coût horaire vendu vs payé** | CA / heures payées vs coût horaire moyen chargé | Pilotage économique global de l'atelier | ratio > 1.3 |
+
+**Indicateur volontairement exclu** : le classement de productivité entre salariées. L'information individuelle existe (coefficients) mais reste un outil de gestion des compétences réservé au dirigeant, jamais un tableau d'affichage (§11, risque social).
+
+**Données nécessaires** : tout est calculable depuis le schéma du §5 — aucune saisie supplémentaire, c'est un critère de conception (les KPI sont des sous-produits gratuits de l'activité pointée).
+
+**Améliorations futures** : taux d'incidents par type (qualité), délai moyen de passage (lead time) par type de vêtement, KPI RSE demandés par les maisons.
+
+---
+
+## 10. Tableaux de bord
+
+### 10.1 Dashboard dirigeant (É1)
+
+**Logique métier** : répondre en 10 secondes aux trois questions du matin — *quelque chose brûle-t-il ? l'atelier tourne-t-il ? gagne-t-on de l'argent ?* — organisées en trois bandeaux par horizon temporel.
+
+- **Bandeau « Aujourd'hui »** : qui travaille sur quoi en ce moment (10 cartes salariées, tâche en cours, avancement), alertes actives (commandes à risque en rouge, pointages anormaux, incidents non résolus). Toute alerte est cliquable → action (replanifier, corriger, contacter).
+- **Bandeau « Ce mois »** : jauge taux de service, taux d'occupation global, plan de charge des 4 prochaines semaines (histogramme charge vs capacité — la visualisation qui remplace le calcul mental du dirigeant), commandes à livrer sous 14 jours avec leur statut.
+- **Bandeau « Performance »** : marge du mois par client (barres), fiabilité des estimations (courbe MAPE — la "courbe d'apprentissage" du système), écarts gammes/réel les plus marqués (top 3 à recaler).
+
+### 10.2 Dashboard salariée (sur la borne, B4, et compte web personnel)
+
+**Logique métier** : donner à chaque salariée de la visibilité et de la reconnaissance — jamais de la pression comparative. Le tableau de bord salariée est un **miroir personnel**, pas un podium.
+
+- **Ma journée / ma semaine** : tâches du jour ordonnées, planning des 5 prochains jours (visibilité = sérénité, et capacité à signaler tôt un problème : « je ne serai pas là jeudi »).
+- **Mon activité** : pièces terminées cette semaine/ce mois, types de vêtements travaillés, heures pointées (auto-contrôle avant la paie).
+- **Ma progression** : évolution de *ses propres* temps moyens par type de vêtement (sa courbe à elle, sans référence aux autres), compétences acquises/en cours (matrice personnelle). Cadre la donnée de performance comme un outil de développement professionnel.
+- **Absent volontairement** : tout comparatif, tout classement, toute donnée d'une autre salariée, tout coût.
+
+**Justification** : la littérature sur les systèmes de suivi des temps en atelier est sans appel — les dispositifs perçus comme du contrôle pur génèrent contournement et données fausses ; ceux qui rendent de la valeur aux opérateurs (visibilité, reconnaissance, équité de charge) obtiennent l'adhésion. Le dashboard salariée est l'instrument principal de cette contrepartie.
+
+**Données nécessaires** : aucune nouvelle.
+
+**Améliorations futures** : objectifs de formation co-définis affichés dans « Ma progression », badge de polyvalence (nombre d'opérations maîtrisées).
+
+---
+
+## 11. Risques et limites du projet
+
+**Logique métier** : les risques d'un tel projet sont à 70 % humains et organisationnels, 30 % techniques. Les traiter dans la conception (et non après coup) est ce qui distingue un outil adopté d'un logiciel mort.
+
+### R1 — Rejet social du pointage (probabilité haute, impact critique)
+Le risque n°1. Dix couturières expérimentées peuvent percevoir le chronométrage comme une défiance envers leur savoir-faire.
+**Mitigations intégrées à la conception** : aucune donnée comparative visible (§4, §10.2) ; pointages immuables et corrections tracées (équité) ; temps estimé présenté comme repère, jamais comme objectif ; coefficients = outil de formation, pas d'évaluation ; **co-construction** : présenter le projet à l'équipe avant le développement, recueillir leurs irritants (la borne doit aussi LEUR rendre service : visibilité du planning, équité de charge, fin des changements de dernière minute).
+**Limite assumée** : si l'usage venait à dériver vers de l'évaluation individuelle sanctionnante, le dispositif relèverait du contrôle de l'activité des salariés avec des obligations renforcées — c'est un choix de gouvernance, pas de logiciel.
+
+### R2 — Conformité RGPD et droit du travail (probabilité certaine, impact moyen — gérable)
+Les temps individuels, coefficients de performance et coûts horaires sont des **données personnelles**.
+**Obligations** : information écrite préalable des salariées (finalités : planification, coûts, amélioration — pas de finalité disciplinaire si c'est l'engagement pris), registre des traitements, minimisation des accès (§4), durées de conservation définies (ex. pointages détaillés 5 ans, alignement sur les obligations sociales). À 10 salariées, pas de CSE obligatoire (seuil : 11), mais si l'effectif passe le seuil, la consultation du CSE sur un dispositif de suivi de l'activité devient obligatoire — à anticiper dans la roadmap de croissance.
+
+### R3 — Qualité des données de pointage (probabilité haute, impact haut)
+Oublis de clôture, tâches démarrées en retard, pauses non pointées → coefficients faux → plannings faux → perte de confiance (cercle vicieux).
+**Mitigations** : UX borne ≤ 3 tapes (§6.2) ; clôture automatique proposée en fin de journée pour les tâches restées ouvertes ; détection d'anomalies (durée > 2× estimé → alerte, pas intégration silencieuse) ; garde-fous statistiques du §7.3 ; tolérance les 4 premières semaines (période de rodage annoncée).
+
+### R4 — Sur-confiance dans l'algorithme (probabilité moyenne, impact moyen)
+Le planning optimal sur le papier peut être absurde en pratique (enchaînements épuisants, ruptures de continuité sur une pièce délicate).
+**Mitigations** : workflow propose/valide (le dirigeant reste l'expert final) ; règles de stabilité et de continuité (§7.2) ; le système informe mais n'interdit pas les ajustements manuels.
+
+### R5 — Démarrage à froid de l'apprentissage (probabilité certaine, impact faible — anticipé)
+Les coefficients sont inutilisables les premières semaines.
+**Mitigation native** : les gammes existantes servent de référence dès le jour 1 ; bascule progressive vers les coefficients selon `nb_observations` (§7.3). Le système est utile dès la semaine 1 et meilleur chaque mois.
+
+### R6 — Risques techniques
+Panne de la borne ou du réseau (→ mode dégradé : pointage papier de secours + saisie a posteriori tracée ; V2 : file d'attente locale hors-ligne) ; perte de données (sauvegardes quotidiennes testées, hébergement redondé) ; confidentialité inter-maisons (cloisonnement des accès si un portail client voit le jour).
+
+### Limites assumées du périmètre
+1. Le système planifie la **main-d'œuvre**, pas la **matière** : un planning peut être irréalisable si le tissu n'est pas livré (champ `material_ready_date` prévu, module complet hors V1).
+2. L'optimisation reste mono-atelier, mono-site.
+3. Les temps appris supposent une qualité constante : le système mesure la vitesse, pas la qualité — le contrôle qualité reste un processus humain à part entière.
+4. 10 salariées = volume de données modeste : l'apprentissage par opération rare (ex. une broderie spécifique faite 3 fois/an) restera peu fiable ; la gamme standard reste alors la référence.
+
+---
+
+## 12. Roadmap : MVP → Version avancée → Version IA
+
+**Logique métier** : chaque version doit livrer une valeur autonome et produire les données dont la version suivante a besoin. Le MVP capture la donnée (pointages), la V2 l'exploite (optimisation, simulation), la V3 la fait fructifier (apprentissage, prédiction).
+
+### V1 — MVP « Le planning se génère, l'atelier pointe » (≈ 3 mois)
+
+**Périmètre** : référentiel complet (clients, vêtements, gammes, machines, postes) ; profils salariées + matrice de compétences ; commandes et explosion en tâches ; moteur heuristique (§7) avec workflow propose/valide (É4) ; Gantt 2 axes (É3, édition simple) ; borne complète (B1–B3) ; coûts MO simples ; dashboard dirigeant bandeau « Aujourd'hui » + plan de charge ; alertes retard et surcharge.
+**Hors MVP** : simulation, solveur, apprentissage automatique (les coefficients sont calculés mais affichés à titre informatif, sans effet sur le moteur), dashboard salariée web.
+**Critère de passage en V2** : 8 semaines de pointage avec taux de pointage propre ≥ 90 %, et plannings validés sans refonte manuelle majeure dans ≥ 70 % des cas.
+
+### V2 — Version avancée « Le système devient un copilote » (≈ +3 mois)
+
+**Périmètre** : simulation multi-scénarios complète (§8, É5) avec commande hypothétique, absences, heures supplémentaires ; activation des coefficients appris dans le moteur (les 8 semaines de V1 fournissent les `nb_observations ≥ 5`) ; solveur d'optimisation en second moteur (« proposer un scénario optimisé » à côté de la proposition heuristique — comparaison loyale des deux) ; coûts et marges complets (É8) ; dashboards complets (É1 trois bandeaux, B4/compte web salariée) ; corrections de pointage tracées, mode hors-ligne borne ; exports (CSV/PDF pour la comptabilité).
+**Critère de passage en V3** : MAPE des estimations < 15 % et 6 mois d'historique.
+
+### V3 — Version IA « Le système anticipe » (≈ +4 mois, en continu ensuite)
+
+**Périmètre** :
+- **Prédiction probabiliste des retards** : Monte-Carlo sur les distributions de temps réels → « 87 % de chances de livrer à temps » et alerte dès que la probabilité passe sous un seuil, des jours avant que le retard soit visible au planning.
+- **Apprentissage enrichi** : coefficients contextuels (effet série : la 20ᵉ pièce va plus vite que la 1ʳᵉ ; effet complexité matière), détection de dérive (signal formation ou problème process).
+- **Recommandations** : « accepter cette commande au prix X dégrade votre taux de service de 4 points » ; suggestion de formation ciblée (« former Léa aux finitions débloquerait le goulot du jeudi ») ; aide au devis (temps prédit × coût réel + marge cible).
+- **Assistant conversationnel** sur les données de l'atelier (« où en est la commande Chloé ? », « qui peut prendre une veste en urgence semaine 25 ? »).
+
+**Justification de la séquence** : inverser l'ordre (IA d'abord) échouerait faute de données fiables ; le MVP est volontairement « bête mais utile » car sa mission réelle est double — rendre service immédiatement ET construire l'actif de données qui rend les versions suivantes possibles.
+
+---
+
+## Synthèse
+
+Ce projet n'est pas un simple outil de planning : c'est la **numérisation progressive du savoir-faire de gestion de l'atelier**. Le MVP capture ce qui n'existait que dans la tête du dirigeant (gammes, compétences, arbitrages), la V2 le rend manipulable (scénarios, optimisation), la V3 le rend prédictif. Les trois conditions de succès, toutes traitées dans la conception : une borne sans friction (la donnée), un workflow où l'humain valide (la confiance), et une stricte étanchéité des données individuelles (la paix sociale).

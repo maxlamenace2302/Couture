@@ -1,0 +1,317 @@
+# Plan d'implémentation MVP — Assistant de planification atelier couture
+
+**Document de travail destiné à Claude Code. Version 1.0 — Juin 2026.**
+**Document de référence fonctionnel : « Conception — Assistant de planification atelier couture » (Google Drive > Claude > Projet couture). À copier dans le dépôt sous `docs/spec-conception.md` dès la Phase 0.**
+
+---
+
+## 0. Brief pour Claude Code (à lire avant toute ligne de code)
+
+**Le projet** : application web de planification pour un atelier de confection de luxe — 10 salariées, 35 h/semaine, clients maisons de luxe (Vuitton, Chloé…). Le dirigeant saisit des commandes (client, type de vêtement, quantité, date de livraison) ; le système propose un planning d'affectation (salariée × machine × poste × créneau), le dirigeant valide ; les salariées pointent leurs tâches sur une borne partagée ; le système calcule les coûts réels et apprend les temps par salariée.
+
+**Le développeur** : Max, étudiant DCG, profil débutant en développement, fort en logique métier/gestion. Conséquences pratiques pour Claude Code :
+- Expliquer brièvement les choix techniques au fil de l'eau (1-3 phrases, pas des cours).
+- Privilégier la simplicité et la lisibilité à l'élégance ; pas d'abstractions prématurées.
+- Tout doit être reproductible par des commandes documentées dans le README.
+
+**Les 6 principes non négociables** (issus de la spec — toute violation est un bug) :
+1. **Compétence = contrainte dure.** Le moteur n'affecte JAMAIS une opération à une salariée dont le niveau est insuffisant, même pour tenir un délai.
+2. **Workflow propose/valide.** Aucun planning ne devient actif sans validation explicite du dirigeant. Les tâches en cours (`verrouille=true`) ne sont jamais réaffectées.
+3. **Pointages immuables.** Les `time_entries` sont en append-only ; toute correction passe par `time_corrections` (tracée : qui, quand, quoi, motif).
+4. **Aucune donnée comparative entre salariées.** Une salariée ne voit jamais les temps, coefficients, coûts ou plannings des autres. Contrôle au niveau de l'API, pas seulement de l'interface.
+5. **Temps standards jamais écrasés.** Les coefficients appris (`employee_performance`) vivent dans leur propre table ; `routings.temps_standard_min` reste la référence des fiches techniques.
+6. **Gamme flexible 1-N.** Le mode « pièce entière par une salariée » est une gamme à une seule opération — un seul modèle de données pour les deux modes de production.
+
+---
+
+## 1. Stack technique retenue
+
+| Couche | Choix | Justification |
+|---|---|---|
+| Backend + ORM | **Python 3.12 / Django 5** | Django admin = back-office référentiel quasi gratuit (Phase 1) ; Python = langage d'OR-Tools pour le solveur V2 et des calculs statistiques V3 ; framework « batteries incluses » idéal pour un débutant accompagné |
+| Base de données | **PostgreSQL 16** (via Docker Compose en dev) | Intégrité référentielle critique (coûts), contraintes d'exclusion utiles pour les chevauchements de créneaux |
+| Frontend général | **Templates Django + HTMX + Alpine.js + Tailwind CSS** | Pas de SPA à maintenir ; interactivité suffisante pour 90 % des écrans |
+| Gantt (É3) | **Librairie JS dédiée** (évaluer `frappe-gantt` vs `vis-timeline` en Phase 7 — ne PAS coder un Gantt maison) | Le composant le plus risqué du projet ; on s'appuie sur de l'existant |
+| Borne | Mêmes templates Django, route `/borne/`, mode plein écran navigateur | Un seul code, deux interfaces (spec §3) |
+| Tests | **pytest + pytest-django** | Le moteur de planification exige une batterie de tests (voir Phase 5) |
+| Déploiement (Phase 9) | VPS européen (Scaleway/OVH) + Caddy (HTTPS auto) + sauvegardes pg_dump quotidiennes | Souveraineté RGPD (spec §3.2), simplicité |
+
+**Alternative écartée** : Next.js/React full-stack — plus moderne mais double la surface d'apprentissage (TS + React + ORM JS) et coupe de l'écosystème Python nécessaire en V2/V3. Décision réversible tant qu'on est avant la Phase 7.
+
+---
+
+## 2. Méthode de travail avec Claude Code
+
+**Règles de session :**
+1. **Une phase à la fois, dans l'ordre.** Ne jamais commencer la phase N+1 si la *Definition of Done* de la phase N n'est pas verte. Pas de fonctionnalité hors spec sans l'ajouter d'abord à `docs/spec-conception.md`.
+2. **Toujours relire la section de spec concernée** avant d'implémenter (les numéros § sont référencés dans chaque phase ci-dessous).
+3. **TDD sur la logique métier** : machine à états du pointage, calcul des durées, calendrier de disponibilités, moteur — tests AVANT implémentation. Les écrans, eux, peuvent être testés manuellement + tests de fumée.
+4. **Commits petits et fréquents**, messages en français, format `phase-N: description`. Jamais de commit avec des tests rouges.
+5. **Fin de chaque session de travail** : mettre à jour `docs/JOURNAL.md` (3-5 lignes : fait / décidé / prochaine étape / blocages). C'est la mémoire du projet entre les sessions.
+6. **Données réelles = données sensibles.** En dev, uniquement des données fictives (fixtures `seed_demo`). Aucun vrai nom de salariée, aucun vrai prix client dans le dépôt.
+7. En cas de doute entre deux interprétations de la spec : choisir la plus simple, la noter dans le JOURNAL, et la signaler à Max.
+
+**Structure du dépôt cible :**
+```
+atelier/
+├── docs/
+│   ├── spec-conception.md      (copie de la spec Drive — source de vérité)
+│   ├── JOURNAL.md              (journal de bord des sessions)
+│   └── decisions.md            (choix techniques actés, format ADR léger)
+├── config/                     (settings Django)
+├── apps/
+│   ├── referentiel/            (clients, vêtements, gammes, machines, postes)
+│   ├── personnel/              (salariées, horaires, absences, compétences, perf)
+│   ├── commandes/              (orders, lignes, pièces, tâches)
+│   ├── planification/          (moteur, scénarios, affectations)
+│   ├── pointage/               (borne, time_entries, corrections, incidents)
+│   └── pilotage/               (dashboards, KPI, alertes, coûts)
+├── static/ · templates/
+├── tests/
+├── docker-compose.yml          (PostgreSQL dev)
+└── README.md                   (installation en ≤ 5 commandes)
+```
+
+---
+
+## 3. Phases d'implémentation
+
+> Ordre choisi pour minimiser le risque : chaque phase livre quelque chose d'utilisable seul, et les briques dures (moteur, Gantt) arrivent quand les fondations sont testées. Estimations pour un rythme étudiant en alternance (~6-10 h/semaine) avec Claude Code.
+
+---
+
+### Phase 0 — Fondations (≈ 1 week-end)
+
+**Objectif** : un projet qui démarre en 5 commandes sur n'importe quelle machine.
+
+**Checklist :**
+- [ ] Dépôt git initialisé, `.gitignore` Python/Django, premier commit
+- [ ] `docs/spec-conception.md` copié depuis le Drive ; `JOURNAL.md` et `decisions.md` créés
+- [ ] Projet Django 5 + structure `apps/` ci-dessus (apps vides)
+- [ ] PostgreSQL via `docker-compose up -d`, connexion Django OK
+- [ ] Tailwind + HTMX + Alpine intégrés, page d'accueil « hello atelier » stylée
+- [ ] pytest configuré, 1 test de fumée vert, commande `make test` (ou script)
+- [ ] README : installation complète en ≤ 5 commandes, testée de zéro
+
+**Definition of Done** : `git clone` → README → app qui tourne + tests verts en < 10 minutes.
+
+---
+
+### Phase 1 — Référentiel et modèles de données (≈ 1-2 semaines) — *spec §5*
+
+**Objectif** : tout le schéma de la spec §5.1 en modèles Django + administration des données de référence.
+
+**Checklist :**
+- [ ] Modèles `referentiel` : Client, GarmentType, Operation, Routing, MachineType, Workstation — avec la règle « gamme 1-N » (contrainte d'unicité (garment_type, ordre), validation séquence)
+- [ ] Modèles `personnel` : Employee, EmployeeSchedule, EmployeeAbsence, EmployeeSkill, EmployeePerformance — PIN borne stocké haché
+- [ ] Modèles `commandes` : Order, OrderLine, ProductionUnit, Task (statuts en TextChoices conformes à la spec)
+- [ ] Modèles `planification` : ScheduleVersion, Assignment (contrainte : un seul scénario `active` à la fois — contrainte partielle en base, pas seulement en Python)
+- [ ] Modèles `pointage` : TimeEntry (append-only : pas de vue d'édition, `save()` interdit en update), TimeCorrection, Incident ; modèle `pilotage.Alert`
+- [ ] Django admin configuré pour tout le référentiel et le personnel (listes, filtres, inlines gammes)
+- [ ] Commande `manage.py seed_demo` : 2 clients fictifs, 4 types de vêtements (dont 1 à gamme unique « pièce entière » et 1 à 5 opérations), 3 machines, 2 postes, 10 salariées fictives avec horaires 35 h, compétences variées, 5 commandes
+- [ ] Tests : validations de gamme, unicité scénario actif, hachage PIN, intégrité des statuts
+
+**Definition of Done** : `seed_demo` peuple une base cohérente ; l'admin permet de créer un type de vêtement avec sa gamme complète sans toucher au code ; tests verts.
+
+**Pièges connus** : ne pas sur-modéliser — coller au schéma de la spec §5.1, rien de plus (YAGNI).
+
+---
+
+### Phase 2 — Authentification et rôles (≈ 1 semaine) — *spec §4*
+
+**Objectif** : deux types d'accès étanches — compte dirigeant (web) et identification borne (PIN).
+
+**Checklist :**
+- [ ] Login dirigeant (email + mot de passe), rôle `admin`
+- [ ] Identification borne : grille des salariées actives + PIN 4 chiffres haché, session courte, **déconnexion auto après 30 s d'inactivité**
+- [ ] Matrice de permissions de la spec §4 implémentée côté serveur (décorateurs/mixins) — une salariée ne peut requêter QUE ses tâches/pointages, vérifié par tests
+- [ ] Tests d'étanchéité : salariée A demande les données de salariée B → 403 ; salariée demande un coût horaire → 403
+
+**Definition of Done** : les tests d'étanchéité passent ; impossible d'accéder aux données d'autrui même en forgeant les URLs.
+
+---
+
+### Phase 3 — Commandes et explosion en tâches (≈ 1 semaine) — *spec §2 module C, §7.1*
+
+**Objectif** : de la saisie d'une commande à la création automatique des tâches.
+
+**Checklist :**
+- [ ] Écran liste des commandes (filtres client/statut/échéance, code couleur de risque simple : rouge si `date_livraison − durée_standard_restante < marge`)
+- [ ] Formulaire commande + lignes (É2 simplifié)
+- [ ] Service `exploser_commande()` : confirmation → création des ProductionUnits (1 par pièce) + Tasks (1 par pièce × opération de gamme) avec précédences implicites par `ordre`
+- [ ] Fiche commande : avancement par pièce, temps estimé total
+- [ ] Tests : explosion d'une commande 10 pièces × gamme 4 opérations = 40 tâches ordonnées ; gamme à 1 opération = 10 tâches ; ré-explosion interdite si production démarrée
+
+**Definition of Done** : créer et confirmer une commande depuis l'interface génère les tâches exactes attendues (vérifié par tests).
+
+---
+
+### Phase 4 — Borne et pointage (≈ 2 semaines) — *spec §6.2, §5.1 time_entries*
+
+**Objectif** : le module qui produit la donnée vitale du projet. **La machine à états est LE morceau à blinder.**
+
+**Checklist — machine à états (TDD obligatoire) :**
+- [ ] États d'une tâche côté pointage : `planifiee → en_cours ⇄ en_pause → terminee`, transitions par événements TimeEntry (start/pause/resume/finish)
+- [ ] Règle « une seule tâche en cours par salariée » : démarrer une tâche propose de mettre l'autre en pause (confirmation)
+- [ ] Calcul de durée : Σ des intervalles start/resume → pause/stop/finish, pauses exclues — fonction pure, testée sur ≥ 10 cas (dont : pause à cheval sur midi, journée à cheval sur minuit, double-clic sur Démarrer, finish sans start = rejet)
+- [ ] Clôture de fin de journée : tâches restées `en_cours` à 20 h → mises en pause automatiquement + Alert `pointage_anormal`
+- [ ] Alert si durée en cours > 2× temps estimé
+- [ ] TimeEntry strictement append-only (test : update lève une exception) ; corrections via TimeCorrection uniquement, tracées
+
+**Checklist — interface borne :**
+- [ ] B1 : grille avatars + PIN, gros boutons, navigation ≤ 3 tapes jusqu'à « Démarrer »
+- [ ] B2 : « Mes tâches du jour » ordonnées, tâche en cours affichée en grand avec chrono
+- [ ] B3 : Démarrer / Pause / Terminer pleine largeur + « Signaler un problème » (4 motifs → Incident)
+- [ ] Testé physiquement sur tablette/écran tactile (taille des cibles ≥ 48 px)
+
+**Definition of Done** : une journée de pointage simulée (script de scénario) produit des durées exactes ; tous les cas limites de la machine à états sont couverts par des tests ; le parcours borne tient en 3 tapes.
+
+**Pièges connus** : les horodatages sont TOUJOURS générés côté serveur, en UTC, affichés en Europe/Paris ; ne jamais faire confiance à l'horloge du navigateur.
+
+---
+
+### Phase 5 — Moteur de planification heuristique (≈ 3 semaines) — *spec §7* ⚠️ phase la plus difficile
+
+**Objectif** : `proposer_planning(...)` → un ScheduleVersion `proposition` complet. Le moteur est un module Python pur (`apps/planification/moteur/`), sans dépendance aux vues — testable isolément, remplaçable en V2 (spec §3.2).
+
+**Étape 5a — Calendrier de disponibilités (la vraie difficulté, TDD strict) :**
+- [ ] Fonction `creneaux_disponibles(employee, horizon)` : horaires contractuels − absences − affectations existantes du scénario, retourne des intervalles libres
+- [ ] Réservation multi-ressources : un créneau n'est valable que si salariée ET machine (capacité `quantite_disponible`) ET poste sont libres simultanément
+- [ ] Tests calendrier (≥ 15 cas) : tâche à cheval sur deux jours, absence en milieu de semaine, machine saturée par une autre affectation, poste unique demandé par 2 tâches, horizon vide
+
+**Étape 5b — Boucle d'affectation (spec §7.2 traduite littéralement) :**
+- [ ] Calcul du slack par commande, tri par slack croissant
+- [ ] Filtre candidates (compétence ≥ requise [contrainte DURE], dispo, machine/poste)
+- [ ] Score pondéré w1..w4 (défauts 0.4/0.2/0.3/0.1, paramètres du ScheduleVersion), normalisation des termes
+- [ ] Temps estimé = standard × coefficient si `nb_observations ≥ 5`, sinon lissé vers 1.0 (spec §7.3) — en MVP les coefficients existent mais le moteur peut tourner avec coefficient=1.0 partout
+- [ ] Précédences entre opérations d'une même pièce respectées
+- [ ] Règles de stabilité : tâches verrouillées intouchées ; à score < 5 % d'écart, conserver l'affectation précédente ; continuité de pièce favorisée
+- [ ] Gestion du retard inévitable : signaler la commande + les conflits, ne JAMAIS violer une compétence
+
+**Étape 5c — Batterie de scénarios de test métier (fixtures dédiées) :**
+- [ ] Atelier vide + 1 commande simple → planning trivial correct
+- [ ] 2 commandes en conflit sur une experte unique → la plus urgente la prend
+- [ ] Machine goulot (1 presse, 3 tâches) → sérialisation correcte
+- [ ] Salariée absente une semaine → aucune affectation sur la période
+- [ ] Charge > capacité → retard signalé, pas de violation de compétence
+- [ ] Replanification avec tâches en cours → tâches verrouillées intouchées
+- [ ] Performance : 10 salariées × 20 commandes × 200 tâches planifiées en < 5 s
+
+**Definition of Done** : les 7 scénarios métier passent ; sortie = ScheduleVersion avec indicateurs (retards, occupation, coût MO estimé) ; aucun import Django views/templates dans le module moteur.
+
+---
+
+### Phase 6 — Workflow propose/valide (≈ 1 semaine) — *spec §6.1 É4*
+
+**Checklist :**
+- [ ] Écran É4 : comparaison planning actif vs proposition (tâches déplacées/réaffectées listées, impacts chiffrés : dates de fin, occupation, retards)
+- [ ] Actions Valider (proposition → active, ancienne → archivée, transaction atomique) / Rejeter
+- [ ] Déclencheurs de proposition : bouton manuel + nouvelle commande confirmée + alerte retard
+- [ ] Test de concurrence : pointage qui arrive pendant une génération → pas de corruption (la génération travaille sur un instantané)
+
+**Definition of Done** : cycle complet commande → proposition → validation → planning visible par les salariées sur la borne.
+
+---
+
+### Phase 7 — Gantt interactif (≈ 2 semaines) — *spec §6.1 É3*
+
+**Approche imposée : lecture seule d'abord, édition ensuite.**
+
+**Checklist :**
+- [ ] Mini-comparatif (1 page dans `decisions.md`) : `frappe-gantt` vs `vis-timeline` sur 3 critères — vue par ressource (lignes = salariées), drag-drop, licence. Choisir et acter.
+- [ ] Gantt lecture seule, axe « par salariée » (10 lignes), zoom jour/semaine
+- [ ] Axe commutable « par commande »
+- [ ] Édition : glisser-déposer d'une affectation → validation serveur (compétence, dispo, machine/poste) → conflits affichés en rouge, le dirigeant peut forcer (le système informe, n'interdit pas — spec É3)
+- [ ] Surcouche occupation machines (filigrane ou ligne dédiée)
+
+**Definition of Done** : le dirigeant ajuste une proposition à la souris et la valide ; tout déplacement invalide est signalé visuellement.
+
+**Pièges connus** : c'est la phase où le risque de s'enliser est maximal. Si la librairie choisie bloque après 3 sessions, basculer sur l'alternative plutôt que de la forker.
+
+---
+
+### Phase 8 — Coûts, dashboard, alertes (≈ 1-2 semaines) — *spec §9, §10.1*
+
+**Checklist :**
+- [ ] Calcul coût MO réel (Σ temps pointé × coût horaire) et estimé, marge par commande (É8 simplifié)
+- [ ] Dashboard É1 bandeau « Aujourd'hui » : 10 cartes salariées (tâche en cours, avancement), alertes actives cliquables
+- [ ] Plan de charge 4 semaines : histogramme charge planifiée vs capacité
+- [ ] Alertes actives : commande à risque (slack < seuil), surcharge, pointage anormal (déjà émis en Phase 4)
+- [ ] Recalcul des coefficients `employee_performance` à chaque tâche terminée (lissage α=0.2, garde-fous spec §7.3 : ratios aberrants exclus, incidents exclus) — **affichage informatif seulement, sans effet sur le moteur en MVP**
+- [ ] Tests : coûts exacts sur un scénario de pointage connu ; coefficient après 6 tâches conforme au calcul manuel
+
+**Definition of Done** : après une semaine de données de démo, le dashboard répond aux 3 questions du matin (spec §10.1) et les coûts par commande sont justes au centime.
+
+---
+
+### Phase 9 — Déploiement et recette atelier (≈ 1 semaine + 4 semaines de rodage)
+
+**Checklist technique :**
+- [ ] VPS européen, Caddy (HTTPS auto), PostgreSQL managé ou local au VPS
+- [ ] Sauvegarde pg_dump quotidienne + **test de restauration réussi** (une sauvegarde non testée n'existe pas)
+- [ ] Variables d'environnement (aucun secret dans git), `DEBUG=False`, page d'erreur propre
+- [ ] Procédure de mise à jour documentée (3 commandes max) + procédure de rollback
+
+**Checklist mise en service (spec §11 R1-R3) :**
+- [ ] Réunion de présentation à l'équipe AVANT la mise en service : finalités, ce que les salariées y gagnent, engagement « pas de comparaison, pas d'usage disciplinaire »
+- [ ] Note d'information écrite RGPD remise aux salariées + registre des traitements rédigé
+- [ ] Saisie des données réelles : gammes, matrice de compétences (½ journée avec le dirigeant), commandes en cours
+- [ ] Pointage papier de secours défini (panne)
+- [ ] Période de rodage 4 semaines annoncée : tolérance sur les pointages, recueil des irritants borne chaque semaine
+
+**Definition of Done MVP** = critères de passage V2 de la spec §12 : 8 semaines de pointage avec ≥ 90 % de tâches propres, plannings validés sans refonte manuelle majeure dans ≥ 70 % des cas.
+
+---
+
+## 4. Récapitulatif de progression
+
+| Phase | Contenu | Durée estimée | Difficulté | Statut |
+|---|---|---|---|---|
+| 0 | Fondations | 1 week-end | 🟢 | ☐ |
+| 1 | Référentiel + modèles | 1-2 sem | 🟢 | ☐ |
+| 2 | Auth + rôles | 1 sem | 🟡 | ☐ |
+| 3 | Commandes → tâches | 1 sem | 🟢 | ☐ |
+| 4 | Borne + pointage | 2 sem | 🟡 | ☐ |
+| 5 | Moteur heuristique | 3 sem | 🔴 | ☐ |
+| 6 | Propose/valide | 1 sem | 🟡 | ☐ |
+| 7 | Gantt | 2 sem | 🔴 | ☐ |
+| 8 | Coûts + dashboard | 1-2 sem | 🟡 | ☐ |
+| 9 | Déploiement + recette | 1 sem + rodage | 🟡 | ☐ |
+
+**Total : ≈ 13-15 semaines de développement** à 6-10 h/semaine avec Claude Code, + 8 semaines de rodage en conditions réelles. Jalon de mi-parcours important : fin de Phase 4, l'atelier peut déjà pointer ses temps même sans planning automatique — première valeur livrée.
+
+---
+
+## 5. Message de démarrage à coller dans Claude Code (première session)
+
+```
+Tu travailles sur le projet "atelier" : application de planification pour un
+atelier de confection de luxe (10 salariées). 
+
+Lis dans cet ordre avant toute action :
+1. docs/plan-implementation-mvp.md  (ce document : méthode, phases, checklists)
+2. docs/spec-conception.md          (spécification fonctionnelle complète)
+3. docs/JOURNAL.md                  (état d'avancement, dernière session)
+
+Règles permanentes :
+- Une phase à la fois ; ne pas démarrer une phase si la précédente n'a pas
+  sa Definition of Done verte.
+- Respecter les 6 principes non négociables du §0 du plan.
+- TDD sur toute la logique métier (pointage, calendrier, moteur).
+- Commits petits, messages en français "phase-N: ...", jamais de tests rouges.
+- Mettre à jour docs/JOURNAL.md en fin de session.
+- Je suis débutant en développement : explique brièvement tes choix
+  techniques importants (1-3 phrases), et signale-moi toute ambiguïté de
+  la spec plutôt que de décider seul.
+
+Tâche du jour : Phase 0 — Fondations. Déroule la checklist de la Phase 0
+et arrête-toi quand sa Definition of Done est atteinte.
+```
+
+---
+
+## 6. Quand revenir vers Claude (chat) plutôt que Claude Code
+
+- Modifier ou arbitrer la **spec fonctionnelle** (le document de conception reste la source de vérité — toute évolution validée ici sera reportée dans le Drive).
+- Préparer la **réunion équipe** et la note RGPD (Phase 9).
+- Faire le point d'avancement et replanifier les phases si le rythme réel diverge.
